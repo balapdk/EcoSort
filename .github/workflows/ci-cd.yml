@@ -1,0 +1,92 @@
+name: EcoSort CI
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-package:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run unit tests
+        run: node --test tests/logic.test.js
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check site/logic.js
+          node --check site/app.js
+
+      - name: Start HTTP server
+        run: |
+          python3 -m http.server 8000 \
+            --bind 127.0.0.1 \
+            --directory site &
+          echo $! > /tmp/ecosort-server.pid
+
+      - name: HTTP smoke tests
+        run: |
+          set -e
+
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8000/health.json > /dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -fsS http://127.0.0.1:8000/ > /dev/null
+          curl -fsS http://127.0.0.1:8000/styles.css > /dev/null
+          curl -fsS http://127.0.0.1:8000/logic.js > /dev/null
+          curl -fsS http://127.0.0.1:8000/app.js > /dev/null
+          curl -fsS http://127.0.0.1:8000/health.json > /dev/null
+          curl -fsS http://127.0.0.1:8000/version.json > /dev/null
+
+      - name: Stamp release version
+        if: github.event_name == 'push'
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          with open("site/version.json", "w") as f:
+              json.dump({
+                  "version": "1.0.0",
+                  "commit": os.environ["COMMIT_SHA"]
+              }, f)
+          PY
+
+      - name: Package application
+        if: github.event_name == 'push'
+        run: |
+          cd site
+          zip -r ../ecosort-release.zip .
+          cd ..
+          sha256sum ecosort-release.zip > ecosort-release.zip.sha256
+
+      - name: Upload release artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ecosort-release-${{ github.sha }}
+          path: |
+            ecosort-release.zip
+            ecosort-release.zip.sha256

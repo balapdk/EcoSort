@@ -1,0 +1,465 @@
+name: EcoSort CI/CD
+
+on:
+  push:
+    branches:
+      - main
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ecosort-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: RG-Birlasoft05
+  VM_NAME: vm-ecosort-05
+  STORAGE_ACCOUNT: ecosortstorage05
+  CONTAINER_NAME: releases
+  RELEASE_VERSION: "1.0.0"
+
+jobs:
+
+  # ==========================================
+  # JOB 1: CI TESTING AND PACKAGING
+  # ==========================================
+
+  test-and-package:
+    name: Test and Package EcoSort
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+
+      # --------------------------------------
+      # Checkout repository
+      # --------------------------------------
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------
+      # Setup Node.js
+      # --------------------------------------
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      # --------------------------------------
+      # Run unit tests
+      # --------------------------------------
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+
+          node --test tests/logic.test.js
+
+      # --------------------------------------
+      # JavaScript syntax validation
+      # --------------------------------------
+
+      - name: Check JavaScript syntax
+        run: |
+          set -euo pipefail
+
+          node --check site/logic.js
+          node --check site/app.js
+
+      # --------------------------------------
+      # Start local HTTP server
+      # --------------------------------------
+
+      - name: Start HTTP server
+        run: |
+          set -euo pipefail
+
+          python3 -m http.server 8000 \
+            --bind 127.0.0.1 \
+            --directory site &
+
+          echo $! > /tmp/ecosort-server.pid
+
+      # --------------------------------------
+      # HTTP smoke tests
+      # --------------------------------------
+
+      - name: HTTP smoke tests
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 20); do
+
+            echo "Health check attempt: $attempt"
+
+            if curl -fsS \
+              http://127.0.0.1:8000/health.json \
+              > /dev/null; then
+
+              break
+
+            fi
+
+            sleep 1
+
+          done
+
+          for asset in \
+            index.html \
+            styles.css \
+            logic.js \
+            app.js \
+            health.json \
+            version.json
+          do
+
+            curl -fsS \
+              "http://127.0.0.1:8000/$asset" \
+              > /dev/null
+
+          done
+
+          curl -fsS \
+            http://127.0.0.1:8000/ \
+            > /dev/null
+
+          echo "HTTP_SMOKE_TEST_SUCCESS"
+
+      # --------------------------------------
+      # Stamp release version
+      # --------------------------------------
+
+      - name: Stamp release version
+        if: github.event_name == 'push'
+
+        env:
+          COMMIT_SHA: ${{ github.sha }}
+
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          version = {
+              "version": os.environ["RELEASE_VERSION"],
+              "commit": os.environ["COMMIT_SHA"]
+          }
+
+          with open(
+              "site/version.json",
+              "w",
+              encoding="utf-8"
+          ) as file:
+              json.dump(version, file)
+
+          print("Release version:", version["version"])
+          print("Commit:", version["commit"])
+          PY
+
+      # --------------------------------------
+      # Package application
+      # --------------------------------------
+
+      - name: Package EcoSort release
+        if: github.event_name == 'push'
+
+        run: |
+          set -euo pipefail
+
+          RELEASE_NAME="ecosort-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+
+          cd site
+
+          zip -r "../${RELEASE_NAME}" .
+
+          cd ..
+
+          sha256sum "${RELEASE_NAME}" \
+            > "${RELEASE_NAME}.sha256"
+
+          sha256sum -c "${RELEASE_NAME}.sha256"
+
+          unzip -t "${RELEASE_NAME}"
+
+          echo "RELEASE_NAME=${RELEASE_NAME}" \
+            >> "$GITHUB_ENV"
+
+          echo "RELEASE_PACKAGE_SUCCESS"
+
+      # --------------------------------------
+      # Upload GitHub artifact
+      # --------------------------------------
+
+      - name: Upload release artifact
+        if: github.event_name == 'push'
+
+        uses: actions/upload-artifact@v4
+
+        with:
+          name: ecosort-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+          path: |
+            ecosort-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}.zip
+            ecosort-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}.zip.sha256
+
+          if-no-files-found: error
+
+          retention-days: 30
+
+  # ==========================================
+  # JOB 2: AZURE CONTINUOUS DEPLOYMENT
+  # ==========================================
+
+  deploy:
+    name: Deploy EcoSort to Azure
+
+    needs: test-and-package
+
+    if: >-
+      github.event_name == 'push' &&
+      github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+
+      # --------------------------------------
+      # Checkout repository
+      # --------------------------------------
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # --------------------------------------
+      # Download release artifact
+      # --------------------------------------
+
+      - name: Download release artifact
+        uses: actions/download-artifact@v4
+
+        with:
+          name: ecosort-release-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+          path: release
+
+      # --------------------------------------
+      # Verify release checksum
+      # --------------------------------------
+
+      - name: Verify release checksum
+        run: |
+          set -euo pipefail
+
+          cd release
+
+          RELEASE_NAME="ecosort-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+
+          sha256sum -c "${RELEASE_NAME}.sha256"
+
+          unzip -t "${RELEASE_NAME}"
+
+          echo "RELEASE_VERIFIED"
+
+      # --------------------------------------
+      # Azure Login using OIDC
+      # --------------------------------------
+
+      - name: Azure Login using OIDC
+        uses: azure/login@v2
+
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      # --------------------------------------
+      # Verify Azure authentication
+      # --------------------------------------
+
+      - name: Verify Azure authentication
+        run: |
+          set -euo pipefail
+
+          az account show \
+            --query "{Name:name,Id:id,Tenant:tenantId}" \
+            --output table
+
+      # --------------------------------------
+      # Upload release ZIP to Blob Storage
+      # --------------------------------------
+
+      - name: Upload release ZIP to Blob Storage
+        run: |
+          set -euo pipefail
+
+          RELEASE_NAME="ecosort-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+
+          az storage blob upload \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$CONTAINER_NAME" \
+            --name "$RELEASE_NAME" \
+            --file "release/$RELEASE_NAME" \
+            --auth-mode login \
+            --overwrite false
+
+          echo "BLOB_ZIP_UPLOAD_SUCCESS"
+
+      # --------------------------------------
+      # Upload SHA-256 checksum
+      # --------------------------------------
+
+      - name: Upload release checksum
+        run: |
+          set -euo pipefail
+
+          RELEASE_NAME="ecosort-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+
+          az storage blob upload \
+            --account-name "$STORAGE_ACCOUNT" \
+            --container-name "$CONTAINER_NAME" \
+            --name "${RELEASE_NAME}.sha256" \
+            --file "release/${RELEASE_NAME}.sha256" \
+            --auth-mode login \
+            --overwrite false
+
+          echo "BLOB_CHECKSUM_UPLOAD_SUCCESS"
+
+      # --------------------------------------
+      # Deploy using Azure VM Run Command
+      # --------------------------------------
+
+      - name: Deploy release using VM Run Command
+
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+
+        run: |
+          set -euo pipefail
+
+          RELEASE_NAME="ecosort-${EXPECTED_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.zip"
+
+          echo "Preparing Azure VM deployment"
+
+          # Encode the reviewed deployment script
+          SCRIPT_BASE64="$(base64 -w 0 scripts/deploy.sh)"
+
+          # Construct VM-side script
+          REMOTE_SCRIPT=$(cat <<EOF
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          SCRIPT_PATH="/tmp/ecosort-deploy-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.sh"
+
+          printf '%s' '${SCRIPT_BASE64}' | base64 -d > "\$SCRIPT_PATH"
+
+          chmod 700 "\$SCRIPT_PATH"
+
+          if bash "\$SCRIPT_PATH" \
+            '${RELEASE_NAME}' \
+            '${EXPECTED_SHA}'; then
+
+              echo 'ECOSORT_RUN_COMMAND_OK:${EXPECTED_SHA}'
+
+          else
+
+              echo 'ECOSORT_RUN_COMMAND_FAILED'
+              exit 1
+
+          fi
+          EOF
+          )
+
+          # Invoke script on existing Azure VM
+          az vm run-command invoke \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "$VM_NAME" \
+            --command-id RunShellScript \
+            --scripts "$REMOTE_SCRIPT" \
+            --output json \
+            > deployment-result.json
+
+          # Inspect Run Command output
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          with open(
+              "deployment-result.json",
+              encoding="utf-8"
+          ) as file:
+              result = json.load(file)
+
+          messages = "\n".join(
+              str(item.get("message", ""))
+              for item in result.get("value", [])
+          )
+
+          print(messages)
+
+          expected_sha = os.environ["EXPECTED_SHA"]
+
+          success_marker = (
+              f"ECOSORT_RUN_COMMAND_OK:{expected_sha}"
+          )
+
+          if "DEPLOYMENT_SUCCESS" not in messages:
+              print(
+                  "ERROR: Deployment success marker missing",
+                  file=sys.stderr
+              )
+              sys.exit(1)
+
+          if success_marker not in messages:
+              print(
+                  "ERROR: VM Run Command success marker missing",
+                  file=sys.stderr
+              )
+              sys.exit(1)
+
+          if "ECOSORT_RUN_COMMAND_FAILED" in messages:
+              print(
+                  "ERROR: VM reported deployment failure",
+                  file=sys.stderr
+              )
+              sys.exit(1)
+
+          print("AZURE_DEPLOYMENT_SUCCESS")
+          PY
+
+      # --------------------------------------
+      # Deployment summary
+      # --------------------------------------
+
+      - name: Deployment summary
+        if: success()
+
+        run: |
+          {
+            echo "## EcoSort Deployment"
+            echo ""
+            echo "- Status: SUCCESS"
+            echo "- Version: ${RELEASE_VERSION}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Run ID: ${GITHUB_RUN_ID}"
+            echo "- Run Attempt: ${GITHUB_RUN_ATTEMPT}"
+            echo "- VM: ${VM_NAME}"
+            echo "- Storage: ${STORAGE_ACCOUNT}"
+            echo "- UTC: $(date -u +%FT%TZ)"
+          } >> "$GITHUB_STEP_SUMMARY"

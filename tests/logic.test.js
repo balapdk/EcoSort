@@ -11,3 +11,6 @@ test('validates ID, material and weight including accepted boundaries',()=>{for(
 test('processes a pending batch and retains original intake details',()=>{const r=E.register([],input,'1',now);const next=E.process(r,'1',now);assert.equal(r[0].status,'pending');assert.equal(next[0].status,'processed');assert.equal(next[0].weight,25.5);assert.equal(next[0].processedAt,now);});
 test('rejects unknown or processed records, duplicate internal IDs and bad timestamps',()=>{const r=E.register([],input,'1',now);assert.throws(()=>E.process(r,'missing',now));assert.throws(()=>E.process(E.process(r,'1',now),'1',now));assert.throws(()=>E.register(r,{...input,batch:'RB-102'},'1',now),/ID/);assert.throws(()=>E.register([],input,'1','invalid'),/timestamp/);});
 test('filters pending and processed batches without altering totals',()=>{const r=E.register(E.process(E.register([],input,'1',now),'1',now),{...input,batch:'RB-102',weight:'10.25'},'2',now);assert.equal(E.filter(r,'processed').length,1);assert.equal(E.filter(r,'pending').length,1);assert.equal(E.filter(r,'all').length,2);assert.deepEqual(E.totals(r),{total:2,pending:1,processed:1,weight:35.75});});
+test('CI failure demonstration', () => {
+    assert.equal(1, 2);
+});

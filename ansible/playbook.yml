@@ -1,0 +1,89 @@
+---
+- name: Configure EcoSort Azure VM
+  hosts: ecosort
+  become: true
+
+  tasks:
+
+    - name: Install required packages
+      apt:
+        name:
+          - nginx
+          - curl
+          - unzip
+        state: present
+        update_cache: true
+
+    - name: Create EcoSort website directory
+      file:
+        path: /var/www/ecosort
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Copy EcoSort website files
+      copy:
+        src: ../site/
+        dest: /var/www/ecosort/
+        owner: root
+        group: root
+        mode: preserve
+
+    - name: Configure Nginx
+      copy:
+        dest: /etc/nginx/sites-available/ecosort
+        content: |
+          server {
+              listen 127.0.0.1:80 default_server;
+              server_name _;
+
+              root /var/www/ecosort;
+              index index.html;
+
+              location / {
+                  try_files $uri $uri/ =404;
+              }
+          }
+        owner: root
+        group: root
+        mode: '0644'
+      notify: Restart Nginx
+
+    - name: Enable EcoSort Nginx site
+      file:
+        src: /etc/nginx/sites-available/ecosort
+        dest: /etc/nginx/sites-enabled/ecosort
+        state: link
+      notify: Restart Nginx
+
+    - name: Remove default Nginx site
+      file:
+        path: /etc/nginx/sites-enabled/default
+        state: absent
+      notify: Restart Nginx
+
+    - name: Enable and start Nginx
+      service:
+        name: nginx
+        state: started
+        enabled: true
+
+    - name: Apply Nginx changes
+      meta: flush_handlers
+
+    - name: Verify EcoSort health endpoint
+      uri:
+        url: http://127.0.0.1/health.json
+        status_code: 200
+        return_content: true
+      register: health_result
+      failed_when: >
+        health_result.status != 200 or
+        health_result.json.status != "ok"
+
+  handlers:
+    - name: Restart Nginx
+      service:
+        name: nginx
+        state: restarted

@@ -21,3 +21,16 @@ node_modules/
 
 # Editor
 .vscode/
+
+# Additional Terraform files
+tfplan
+*.tfvars.json
+crash.*.log
+
+# Local Ansible inventory
+ansible/inventory.ini
+
+# Backup and release files
+*.bak
+*.zip
+*.zip.sha256

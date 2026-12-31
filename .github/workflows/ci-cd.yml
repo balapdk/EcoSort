@@ -21,7 +21,7 @@ env:
   VM_NAME: vm-ecosort-05
   STORAGE_ACCOUNT: ecosortstorage05
   CONTAINER_NAME: releases
-  RELEASE_VERSION: "1.0.0"
+  RELEASE_VERSION: "2.0.0"
 
 jobs:
 
